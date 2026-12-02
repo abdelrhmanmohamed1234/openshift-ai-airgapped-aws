@@ -1,0 +1,41 @@
+---
+# Called after the bootstrap node was removed from HAProxy and Terraform.
+# Workers join with two CSRs each (client, then serving); keep approving
+# until every expected node is Ready.
+- name: Approve CSRs until all nodes are Ready
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc get csr --no-headers | awk '$NF == "Pending" {print $1}' \
+      | xargs --no-run-if-empty oc adm certificate approve >/dev/null
+    oc get nodes --no-headers | awk '$2 == "Ready"' | wc -l
+  register: ready_nodes
+  until: ready_nodes.stdout_lines[-1] | int >= (master_ips | length + worker_ips | length)
+  retries: 90
+  delay: 20
+  changed_when: false
+
+- name: Approve any late serving CSRs
+  ansible.builtin.shell: |
+    set -o pipefail
+    for i in $(seq 1 6); do
+      oc get csr --no-headers | awk '$NF == "Pending" {print $1}' \
+        | xargs --no-run-if-empty oc adm certificate approve
+      sleep 10
+    done
+  changed_when: false
+
+- name: Configure image registry storage before waiting for completion
+  ansible.builtin.include_role:
+    name: cluster_config
+    tasks_from: registry
+
+- name: Wait for install to complete (30-60 minutes)
+  ansible.builtin.command: openshift-install wait-for install-complete --dir {{ install_dir }} --log-level info
+  async: 5400
+  poll: 30
+  register: install_complete
+  changed_when: false
+
+- name: Show console URL
+  ansible.builtin.debug:
+    msg: "{{ install_complete.stderr_lines | select('search', 'web-console') | list }}"

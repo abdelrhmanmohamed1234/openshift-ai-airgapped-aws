@@ -1,0 +1,28 @@
+---
+# allowedRegistries          -> CRI-O on every node (policy.json), reload only
+# allowedRegistriesForImport -> ImageStream imports
+# Source registries must stay listed: IDMS redirects pulls to the mirror,
+# but the policy is evaluated against the original image name.
+- name: Set allowed registries
+  ansible.builtin.command:
+    argv:
+      - oc
+      - patch
+      - image.config.openshift.io/cluster
+      - --type=merge
+      - -p
+      - "{{ patch | to_json }}"
+  vars:
+    allowed:
+      - "{{ registry }}"
+      - quay.io
+      - registry.redhat.io
+      - registry.access.redhat.com
+      - image-registry.openshift-image-registry.svc:5000
+    patch:
+      spec:
+        registrySources:
+          allowedRegistries: "{{ allowed }}"
+        allowedRegistriesForImport: "{{ allowed[:4] | map('community.general.dict_kv', 'domainName') | map('combine', {'insecure': false}) | list }}"
+  register: registries
+  changed_when: "'no change' not in registries.stdout"

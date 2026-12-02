@@ -1,0 +1,13 @@
+---
+# oc-mirror names the CatalogSource after the catalog image (cs-...).
+- name: Find the mirrored CatalogSource
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc get catalogsource -n openshift-marketplace --no-headers | awk '$1 ~ /^cs-/ {print $1}' | head -1
+  register: cs_name
+  changed_when: false
+  failed_when: cs_name.stdout | length == 0
+
+- name: Remember the CatalogSource name
+  ansible.builtin.set_fact:
+    catalog_source_name: "{{ cs_name.stdout }}"

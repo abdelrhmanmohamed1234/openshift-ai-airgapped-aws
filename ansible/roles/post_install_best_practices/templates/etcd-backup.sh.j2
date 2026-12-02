@@ -1,0 +1,26 @@
+#!/bin/bash
+# Managed by Ansible. Takes an etcd snapshot on a master with Red Hat's
+# cluster-backup.sh and copies it to the bastion. Keep both files of a backup
+# together: static_kuberesources holds the etcd encryption keys.
+set -euo pipefail
+
+MASTERS="{{ master_ips | join(' ') }}"
+KEY=/root/.ssh/id_ed25519
+DEST={{ etcd_backup_dir }}
+TS=$(date +%Y%m%d-%H%M)
+OPTS="-i ${KEY} -o StrictHostKeyChecking=no -o ConnectTimeout=10"
+
+# Use the first reachable master
+for m in ${MASTERS}; do
+  if ssh ${OPTS} core@${m} true 2>/dev/null; then MASTER=${m}; break; fi
+done
+: "${MASTER:?no master reachable}"
+
+ssh ${OPTS} core@${MASTER} "sudo rm -rf /home/core/backup && sudo /usr/local/bin/cluster-backup.sh /home/core/backup && sudo chown -R core: /home/core/backup"
+mkdir -p "${DEST}/${TS}"
+scp ${OPTS} "core@${MASTER}:/home/core/backup/*" "${DEST}/${TS}/"
+ssh ${OPTS} core@${MASTER} "sudo rm -rf /home/core/backup"
+chmod 600 "${DEST}/${TS}"/*
+
+find "${DEST}" -mindepth 1 -maxdepth 1 -type d -mtime +{{ etcd_backup_retention_days }} -exec rm -rf {} +
+echo "backup done: ${DEST}/${TS} (from ${MASTER})"

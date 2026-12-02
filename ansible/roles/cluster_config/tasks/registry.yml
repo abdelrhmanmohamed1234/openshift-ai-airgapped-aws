@@ -1,0 +1,29 @@
+---
+# AWS without S3 access leaves the image registry Degraded, which can block
+# 'wait-for install-complete'. Give it an EBS-backed PVC instead.
+- name: Wait for the image registry config and the gp3-csi StorageClass
+  ansible.builtin.shell: |
+    oc get configs.imageregistry.operator.openshift.io cluster >/dev/null && oc get storageclass gp3-csi >/dev/null
+  register: reg_ready
+  until: reg_ready.rc == 0
+  retries: 60
+  delay: 20
+  changed_when: false
+
+- name: Render registry PVC
+  ansible.builtin.template:
+    src: registry-pvc.yaml.j2
+    dest: "{{ work_dir }}/registry-pvc.yaml"
+    mode: "0644"
+
+- name: Create registry PVC
+  ansible.builtin.command: oc apply -f {{ work_dir }}/registry-pvc.yaml
+  register: pvc
+  changed_when: "'unchanged' not in pvc.stdout"
+
+- name: Configure the image registry to use the PVC
+  ansible.builtin.command: >
+    oc patch configs.imageregistry.operator.openshift.io cluster --type merge
+    -p '{"spec":{"managementState":"Managed","replicas":1,"rolloutStrategy":"Recreate","storage":{"s3":null,"pvc":{"claim":"registry-storage"}}}}'
+  register: reg
+  changed_when: "'no change' not in reg.stdout"

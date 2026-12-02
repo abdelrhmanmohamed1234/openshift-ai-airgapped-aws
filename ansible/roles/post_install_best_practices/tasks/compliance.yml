@@ -1,0 +1,96 @@
+---
+- name: Find the mirrored catalog name
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: catalog_name
+
+- name: Render Compliance Operator subscription
+  ansible.builtin.template:
+    src: compliance.yaml.j2
+    dest: "{{ work_dir }}/compliance.yaml"
+    mode: "0644"
+
+- name: Install Compliance Operator
+  ansible.builtin.command: oc apply -f {{ work_dir }}/compliance.yaml
+  register: co_sub
+  changed_when: "'unchanged' not in co_sub.stdout"
+
+- name: Wait for the operator to be installed
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: wait_csv
+  vars:
+    csv_namespace: openshift-compliance
+    csv_prefix: compliance-operator
+
+- name: Wait for CIS profiles to be parsed
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc get profiles.compliance -n openshift-compliance --no-headers | awk '{print $1}' | grep -cE '^ocp4-cis(-node)?$'
+  register: profiles
+  until: profiles.stdout | int == 2
+  retries: 40
+  delay: 15
+  changed_when: false
+
+- name: Render CIS scan binding
+  ansible.builtin.template:
+    src: cis-scan.yaml.j2
+    dest: "{{ work_dir }}/cis-scan.yaml"
+    mode: "0644"
+
+- name: Start CIS scan
+  ansible.builtin.command: oc apply -f {{ work_dir }}/cis-scan.yaml
+  register: scan
+  changed_when: "'unchanged' not in scan.stdout"
+
+- name: Wait for the scan to finish
+  ansible.builtin.command: oc get compliancesuite cis-scan -n openshift-compliance -o jsonpath='{.status.phase}'
+  register: suite
+  until: suite.stdout == "DONE"
+  retries: 60
+  delay: 30
+  changed_when: false
+
+- name: Apply automatic remediations
+  when: compliance_apply_remediations | bool
+  block:
+    - name: List remediations not applied yet
+      ansible.builtin.shell: |
+        set -o pipefail
+        oc get complianceremediations -n openshift-compliance --no-headers | awk '$2 == "NotApplied" {print $1}'
+      register: remediations
+      changed_when: false
+
+    - name: Apply remediations
+      ansible.builtin.command: >
+        oc patch complianceremediation {{ item }} -n openshift-compliance
+        --type merge -p '{"spec":{"apply":true}}'
+      loop: "{{ remediations.stdout_lines }}"
+      changed_when: true
+
+    - name: Wait for remediations to roll out (API server restarts, etcd encryption)
+      ansible.builtin.include_role:
+        name: common
+        tasks_from: wait_stable
+      vars:
+        wait_retries: 180
+
+    - name: Rescan after remediation
+      ansible.builtin.command: >
+        oc annotate compliancescans/ocp4-cis compliance.openshift.io/rescan= -n openshift-compliance --overwrite
+      when: remediations.stdout_lines | length > 0
+      changed_when: true
+
+- name: Collect failed checks
+  ansible.builtin.shell: |
+    set -o pipefail
+    sleep 120
+    oc get compliancecheckresults -n openshift-compliance \
+      -l compliance.openshift.io/check-status=FAIL --no-headers | awk '{print $1" ("$3")"}'
+  register: failed_checks
+  changed_when: false
+
+- name: Report remaining CIS failures (documented exceptions in README)
+  ansible.builtin.debug:
+    msg: "{{ failed_checks.stdout_lines }}"

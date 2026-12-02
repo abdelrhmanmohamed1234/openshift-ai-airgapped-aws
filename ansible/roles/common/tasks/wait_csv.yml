@@ -1,0 +1,12 @@
+---
+# Inputs: csv_namespace, csv_prefix
+- name: "Wait for {{ csv_prefix }} to reach Succeeded"
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc get csv -n {{ csv_namespace }} --no-headers 2>/dev/null \
+      | awk '$1 ~ /^{{ csv_prefix }}/ {print $NF}' | head -1
+  register: csv_phase
+  until: csv_phase.stdout == "Succeeded"
+  retries: 60
+  delay: 20
+  changed_when: false

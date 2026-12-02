@@ -1,0 +1,178 @@
+---
+- name: Ensure PyYAML is available for the helper scripts
+  ansible.builtin.dnf:
+    name: python3-pyyaml
+    state: present
+
+- name: Create AWS config directory
+  ansible.builtin.file:
+    path: /root/.aws
+    state: directory
+    mode: "0700"
+
+# openshift-install needs AWS credentials to validate the platform even in
+# UPI/Manual mode. They are written here and removed by the ignition role.
+- name: Write temporary AWS credentials for openshift-install
+  ansible.builtin.copy:
+    dest: /root/.aws/credentials
+    mode: "0600"
+    content: |
+      [default]
+      aws_access_key_id = {{ lookup('env', 'AWS_ACCESS_KEY_ID') }}
+      aws_secret_access_key = {{ lookup('env', 'AWS_SECRET_ACCESS_KEY') }}
+      {% if lookup('env', 'AWS_SESSION_TOKEN') | length > 0 %}
+      aws_session_token = {{ lookup('env', 'AWS_SESSION_TOKEN') }}
+      {% endif %}
+  no_log: true
+
+# ---------- install-config.yaml ----------
+- name: Read inputs for install-config
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - /root/pull-secret-mirror.json
+    - /root/.ssh/id_ed25519.pub
+    - "{{ quay_root_ca }}"
+  register: ic_inputs
+  no_log: true
+
+- name: Set install-config facts
+  ansible.builtin.set_fact:
+    mirror_pull_secret: "{{ (ic_inputs.results[0].content | b64decode | from_json) | to_json }}"
+    node_ssh_pubkey: "{{ ic_inputs.results[1].content | b64decode | trim }}"
+    quay_ca_pem: "{{ ic_inputs.results[2].content | b64decode | trim }}"
+  no_log: true
+
+- name: Render install-config.yaml (kept as a reference copy)
+  ansible.builtin.template:
+    src: install-config.yaml.j2
+    dest: "{{ work_dir }}/install-config.yaml"
+    mode: "0600"
+
+# ---------- CredentialsRequests -> IAM policies ----------
+- name: Extract CredentialsRequests from the mirrored release image
+  ansible.builtin.command: >
+    oc adm release extract
+    --credentials-requests --included
+    --install-config {{ work_dir }}/install-config.yaml
+    --registry-config /root/pull-secret-merged.json
+    --to {{ work_dir }}/credreqs
+    {{ registry }}/{{ mirror_namespace }}/openshift/release-images:{{ ocp_version }}-x86_64
+  args:
+    creates: "{{ work_dir }}/credreqs"
+
+- name: Copy policy converter
+  ansible.builtin.copy:
+    src: credreqs-to-policies.py
+    dest: "{{ work_dir }}/credreqs-to-policies.py"
+    mode: "0755"
+
+- name: Convert CredentialsRequests to IAM policies
+  ansible.builtin.command: python3 {{ work_dir }}/credreqs-to-policies.py {{ work_dir }}/credreqs {{ work_dir }}/iam-policies
+  args:
+    creates: "{{ work_dir }}/iam-policies/secrets.json"
+
+- name: List generated policy files
+  ansible.builtin.find:
+    paths: "{{ work_dir }}/iam-policies"
+    patterns: "*.json"
+  register: policy_files
+
+- name: Fetch IAM policies to the laptop for Terraform
+  ansible.builtin.fetch:
+    src: "{{ item.path }}"
+    dest: "{{ terraform_dir }}/iam-policies/"
+    flat: true
+  loop: "{{ policy_files.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+# ---------- Manifests ----------
+- name: Check for existing manifests
+  ansible.builtin.stat:
+    path: "{{ install_dir }}/manifests"
+  register: manifests_dir
+
+- name: Check for existing ignition
+  ansible.builtin.stat:
+    path: "{{ install_dir }}/bootstrap.ign"
+  register: ignition_file
+
+- name: Create manifests
+  when: not manifests_dir.stat.exists and not ignition_file.stat.exists
+  block:
+    - name: Prepare install directory
+      ansible.builtin.file:
+        path: "{{ install_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Copy install-config into the install directory (it is consumed)
+      ansible.builtin.copy:
+        src: "{{ work_dir }}/install-config.yaml"
+        dest: "{{ install_dir }}/install-config.yaml"
+        remote_src: true
+        mode: "0600"
+
+    - name: Run openshift-install create manifests
+      ansible.builtin.command: openshift-install create manifests --dir {{ install_dir }}
+      changed_when: true
+
+    - name: Remove Machine API objects (UPI creates machines with Terraform)
+      ansible.builtin.shell: |
+        rm -f {{ install_dir }}/openshift/99_openshift-cluster-api_master-machines-*.yaml
+        rm -f {{ install_dir }}/openshift/99_openshift-cluster-api_worker-machineset-*.yaml
+        rm -f {{ install_dir }}/openshift/99_openshift-machine-api_master-control-plane-machine-set.yaml
+      changed_when: true
+
+    - name: Copy manifest editor
+      ansible.builtin.copy:
+        src: edit-manifests.py
+        dest: "{{ work_dir }}/edit-manifests.py"
+        mode: "0755"
+
+    - name: Edit scheduler and DNS manifests
+      ansible.builtin.command: python3 {{ work_dir }}/edit-manifests.py {{ install_dir }}
+      changed_when: true
+
+    - name: Add IngressController with HostNetwork on workers
+      ansible.builtin.template:
+        src: ingresscontroller.yaml.j2
+        dest: "{{ install_dir }}/manifests/cluster-ingress-default-ingresscontroller.yaml"
+        mode: "0644"
+
+    - name: Keep a backup of the edited manifests
+      ansible.builtin.shell: |
+        rm -rf {{ work_dir }}/manifests-backup
+        cp -a {{ install_dir }} {{ work_dir }}/manifests-backup
+      changed_when: true
+
+# ---------- Values Terraform needs for the nodes ----------
+- name: Read infrastructure ID
+  ansible.builtin.shell: |
+    set -o pipefail
+    if [ -f {{ install_dir }}/metadata.json ]; then
+      jq -r .infraID {{ install_dir }}/metadata.json
+    else
+      python3 -c "import yaml;print(yaml.safe_load(open('{{ install_dir }}/manifests/cluster-infrastructure-02-config.yml'))['status']['infrastructureName'])"
+    fi
+  register: infra_id
+  changed_when: false
+
+- name: Read RHCOS AMI for the region
+  ansible.builtin.shell: |
+    set -o pipefail
+    openshift-install coreos print-stream-json | jq -r '.architectures.x86_64.images.aws.regions["{{ aws_region }}"].image'
+  register: rhcos_ami
+  changed_when: false
+
+- name: Write node inputs for Terraform
+  ansible.builtin.copy:
+    dest: "{{ terraform_dir }}/cluster.auto.tfvars"
+    mode: "0644"
+    content: |
+      # Generated by Ansible (install_prep)
+      rhcos_ami = "{{ rhcos_ami.stdout }}"
+      infra_id  = "{{ infra_id.stdout }}"
+  delegate_to: localhost
+  become: false

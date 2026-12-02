@@ -1,0 +1,16 @@
+---
+# Set include_bootstrap=false (deploy.sh does this after bootstrap-complete)
+# to drop the bootstrap node from the API and MCS backends.
+- name: Render haproxy.cfg
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    mode: "0644"
+    validate: haproxy -c -f %s
+  notify: Reload haproxy
+
+- name: Enable and start haproxy
+  ansible.builtin.systemd:
+    name: haproxy
+    state: started
+    enabled: true

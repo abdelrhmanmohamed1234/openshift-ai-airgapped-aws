@@ -1,0 +1,18 @@
+---
+- name: Render project request template
+  ansible.builtin.template:
+    src: project-template.yaml.j2
+    dest: "{{ work_dir }}/project-template.yaml"
+    mode: "0644"
+
+- name: Apply project request template
+  ansible.builtin.command: oc apply -f {{ work_dir }}/project-template.yaml
+  register: tpl
+  changed_when: "'unchanged' not in tpl.stdout"
+
+- name: Use the template for new projects
+  ansible.builtin.command: >
+    oc patch project.config.openshift.io cluster --type merge
+    -p '{"spec":{"projectRequestTemplate":{"name":"project-request"},"projectRequestMessage":"{{ project_request_message }}"}}'
+  register: projcfg
+  changed_when: "'no change' not in projcfg.stdout"

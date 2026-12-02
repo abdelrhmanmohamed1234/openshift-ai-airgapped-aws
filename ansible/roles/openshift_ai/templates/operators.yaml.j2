@@ -1,0 +1,49 @@
+# cert-manager: certificates for KServe webhooks and internal TLS
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cert-manager-operator
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: cert-manager-operator
+  namespace: cert-manager-operator
+spec: {}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: openshift-cert-manager-operator
+  namespace: cert-manager-operator
+spec:
+  channel: stable-v1
+  name: openshift-cert-manager-operator
+  source: {{ catalog_source_name }}
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic
+---
+# OpenShift AI operator (package name kept from the old "RHODS" name)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: redhat-ods-operator
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: rhods-operator
+  namespace: redhat-ods-operator
+spec: {}
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: rhods-operator
+  namespace: redhat-ods-operator
+spec:
+  channel: stable-{{ rhoai_version }}
+  name: rhods-operator
+  source: {{ catalog_source_name }}
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic

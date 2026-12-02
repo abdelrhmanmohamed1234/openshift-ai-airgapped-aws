@@ -1,0 +1,76 @@
+# Managed by Ansible
+global
+    log         127.0.0.1 local2
+    maxconn     4000
+    daemon
+
+defaults
+    mode                    tcp
+    log                     global
+    option                  dontlognull
+    retries                 3
+    timeout connect         10s
+    timeout client          1m
+    timeout server          1m
+    timeout check           10s
+
+listen stats
+    bind {{ bastion_private_ip }}:9000
+    mode http
+    stats enable
+    stats uri /
+
+# ---------- Kubernetes API ----------
+frontend api
+    bind {{ api_vip }}:6443
+    default_backend api
+
+backend api
+    balance roundrobin
+    option httpchk GET /readyz
+    http-check expect status 200
+    default-server check check-ssl verify none inter 5s fall 3 rise 2
+{% if include_bootstrap | default(true) | bool %}
+    server bootstrap {{ bootstrap_ip }}:6443
+{% endif %}
+{% for ip in master_ips %}
+    server master{{ loop.index }} {{ ip }}:6443
+{% endfor %}
+
+# ---------- Machine Config Server ----------
+frontend mcs
+    bind {{ api_vip }}:22623
+    default_backend mcs
+
+backend mcs
+    balance roundrobin
+    default-server check inter 5s fall 3 rise 2
+{% if include_bootstrap | default(true) | bool %}
+    server bootstrap {{ bootstrap_ip }}:22623
+{% endif %}
+{% for ip in master_ips %}
+    server master{{ loop.index }} {{ ip }}:22623
+{% endfor %}
+
+# ---------- Ingress ----------
+frontend ingress-http
+    bind {{ ingress_vip }}:80
+    default_backend ingress-http
+
+backend ingress-http
+    balance source
+    default-server check inter 5s fall 3 rise 2
+{% for ip in worker_ips %}
+    server worker{{ loop.index }} {{ ip }}:80
+{% endfor %}
+
+frontend ingress-https
+    bind {{ ingress_vip }}:443
+    default_backend ingress-https
+
+backend ingress-https
+    balance source
+    default-server check inter 5s fall 3 rise 2
+{% for ip in worker_ips %}
+    server worker{{ loop.index }} {{ ip }}:443
+{% endfor %}

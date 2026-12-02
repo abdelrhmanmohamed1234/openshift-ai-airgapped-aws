@@ -1,0 +1,11 @@
+---
+- name: Render chrony MachineConfigs
+  ansible.builtin.template:
+    src: chrony-mc.yaml.j2
+    dest: "{{ work_dir }}/chrony-mc.yaml"
+    mode: "0644"
+
+- name: Apply chrony MachineConfigs
+  ansible.builtin.command: oc apply -f {{ work_dir }}/chrony-mc.yaml
+  register: chrony
+  changed_when: "'unchanged' not in chrony.stdout"

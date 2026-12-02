@@ -1,0 +1,23 @@
+{% set all_components = [
+  'aigateway', 'aipipelines', 'dashboard', 'feastoperator', 'kserve', 'kueue',
+  'llamastackoperator', 'mcplifecycleoperator', 'mlflowoperator', 'modelregistry',
+  'ogx', 'ray', 'sparkoperator', 'trainer', 'trainingoperator', 'trustyai', 'workbenches'
+] %}
+apiVersion: datasciencecluster.opendatahub.io/v2
+kind: DataScienceCluster
+metadata:
+  name: default-dsc
+spec:
+  components:
+{% for c in all_components %}
+    {{ c }}:
+      managementState: {{ 'Managed' if c in dsc_managed_components else 'Removed' }}
+{% if c == 'kserve' %}
+      nim:
+        managementState: Removed
+      modelsAsService:
+        managementState: Removed
+      wva:
+        managementState: Removed
+{% endif %}
+{% endfor %}

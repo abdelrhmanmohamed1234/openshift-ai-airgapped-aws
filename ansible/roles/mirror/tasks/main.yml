@@ -1,0 +1,69 @@
+---
+- name: Get the OpenShift AI disconnected image list
+  ansible.builtin.uri:
+    url: "{{ rhoai_helper_url }}"
+    return_content: true
+  register: rhoai_helper
+
+- name: Select CPU images for OpenShift AI
+  ansible.builtin.set_fact:
+    rhoai_extra_images: "{{ rhoai_helper.content | regex_findall(rhoai_image_filter) | unique | sort }}"
+
+- name: Show how many OpenShift AI images were selected
+  ansible.builtin.debug:
+    msg: "{{ rhoai_extra_images | length }} OpenShift AI CPU images selected"
+
+- name: Fail if the helper list returned nothing
+  ansible.builtin.assert:
+    that: rhoai_extra_images | length > 0
+    fail_msg: "No images matched {{ rhoai_image_filter }} in {{ rhoai_helper_url }}"
+
+- name: Render ImageSetConfiguration
+  ansible.builtin.template:
+    src: imageset-config.yaml.j2
+    dest: "{{ work_dir }}/imageset-config.yaml"
+    mode: "0644"
+  register: imageset
+
+- name: Render oc-mirror wrapper
+  ansible.builtin.template:
+    src: run-oc-mirror.sh.j2
+    dest: "{{ work_dir }}/run-oc-mirror.sh"
+    mode: "0755"
+
+- name: Check for a previous successful mirror
+  ansible.builtin.stat:
+    path: "{{ work_dir }}/.mirror-done"
+  register: mirror_done
+
+- name: Mirror release, operators and images (takes 2-4 hours)
+  when: not mirror_done.stat.exists or imageset.changed
+  block:
+    - name: Run oc-mirror
+      ansible.builtin.command: "{{ work_dir }}/run-oc-mirror.sh"
+      async: 28800
+      poll: 60
+      register: mirror_run
+      changed_when: true
+
+    - name: Mark mirror as done
+      ansible.builtin.copy:
+        dest: "{{ work_dir }}/.mirror-done"
+        content: "{{ ansible_date_time.iso8601 }}\n"
+        mode: "0644"
+
+  rescue:
+    - name: Show the last lines of the mirror output
+      ansible.builtin.debug:
+        msg: "{{ (mirror_run.stdout | default('')).split('\n')[-30:] }}"
+
+    - name: Stop here
+      ansible.builtin.fail:
+        msg: "oc-mirror failed. See {{ oc_mirror_logs }} on the bastion, fix, then re-run: ./deploy.sh --from mirror"
+
+- name: Confirm cluster resources were generated
+  ansible.builtin.find:
+    paths: "{{ oc_mirror_workspace }}/working-dir/cluster-resources"
+    patterns: "idms-*.yaml,cs-*.yaml"
+  register: cluster_resources
+  failed_when: cluster_resources.matched < 2

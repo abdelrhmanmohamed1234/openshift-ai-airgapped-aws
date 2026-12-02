@@ -1,0 +1,21 @@
+---
+# httpd serves ignition files to the nodes. It listens on the bastion's
+# primary IP only, on 8080, so it never conflicts with HAProxy on 80/443.
+- name: Listen on bastion IP port 8080
+  ansible.builtin.lineinfile:
+    path: /etc/httpd/conf/httpd.conf
+    regexp: '^Listen '
+    line: "Listen {{ bastion_private_ip }}:8080"
+  notify: Restart httpd
+
+- name: Create ignition directory
+  ansible.builtin.file:
+    path: "{{ ignition_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Enable and start httpd
+  ansible.builtin.systemd:
+    name: httpd
+    state: started
+    enabled: true

@@ -1,0 +1,10 @@
+---
+- name: Render install-config, IAM policies and manifests
+  hosts: bastion
+  become: true
+  environment:
+    PATH: "/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"
+  vars:
+    terraform_dir: "{{ playbook_dir }}/../../terraform"
+  roles:
+    - install_prep

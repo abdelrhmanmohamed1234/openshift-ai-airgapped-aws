@@ -1,0 +1,14 @@
+---
+- name: Wait for bootstrap, then drop it from HAProxy
+  hosts: bastion
+  become: true
+  environment:
+    PATH: "/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"
+    KUBECONFIG: "{{ kubeconfig }}"
+  roles:
+    - role: install
+      vars:
+        install_step: bootstrap
+    - role: loadbalancer
+      vars:
+        include_bootstrap: false

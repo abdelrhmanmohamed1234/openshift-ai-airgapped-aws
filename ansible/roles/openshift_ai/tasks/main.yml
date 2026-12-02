@@ -1,0 +1,94 @@
+---
+- name: Find the mirrored catalog name
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: catalog_name
+
+- name: Render operator subscriptions
+  ansible.builtin.template:
+    src: operators.yaml.j2
+    dest: "{{ work_dir }}/rhoai-operators.yaml"
+    mode: "0644"
+
+- name: Install cert-manager and OpenShift AI operators
+  ansible.builtin.command: oc apply -f {{ work_dir }}/rhoai-operators.yaml
+  register: subs
+  changed_when: "'unchanged' not in subs.stdout"
+
+- name: Wait for cert-manager operator
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: wait_csv
+  vars:
+    csv_namespace: cert-manager-operator
+    csv_prefix: cert-manager-operator
+
+- name: Wait for OpenShift AI operator
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: wait_csv
+  vars:
+    csv_namespace: redhat-ods-operator
+    csv_prefix: rhods-operator
+
+- name: Wait for DSCInitialization to be Ready
+  ansible.builtin.command: oc get dsci default-dsci -o jsonpath='{.status.phase}'
+  register: dsci
+  until: dsci.stdout == "Ready"
+  retries: 40
+  delay: 15
+  changed_when: false
+
+- name: Render DataScienceCluster
+  ansible.builtin.template:
+    src: dsc.yaml.j2
+    dest: "{{ work_dir }}/dsc.yaml"
+    mode: "0644"
+
+- name: Create DataScienceCluster
+  ansible.builtin.command: oc apply -f {{ work_dir }}/dsc.yaml
+  register: dsc
+  changed_when: "'unchanged' not in dsc.stdout"
+
+- name: Wait for DataScienceCluster to be Ready
+  ansible.builtin.command: >
+    oc get dsc default-dsc -o jsonpath='{.status.phase}/{.status.conditions[?(@.type=="Ready")].status}'
+  register: dsc_ready
+  until: dsc_ready.stdout.startswith('Ready/') or dsc_ready.stdout.endswith('/True')
+  retries: 60
+  delay: 20
+  changed_when: false
+
+- name: Wait for the data science gateway to be programmed
+  ansible.builtin.command: >
+    oc get gateway data-science-gateway -n openshift-ingress
+    -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}'
+  register: gw
+  until: gw.stdout == "True"
+  retries: 40
+  delay: 15
+  changed_when: false
+
+- name: Check for image pull failures (missing mirror content)
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc get pods -A --no-headers | grep -E 'ImagePullBackOff|ErrImagePull' || true
+  register: pull_errors
+  changed_when: false
+
+- name: Warn about pods that cannot pull images
+  ansible.builtin.debug:
+    msg:
+      - "Some pods cannot pull images. Add the missing images to additional_images and re-run: ./deploy.sh --from mirror"
+      - "{{ pull_errors.stdout_lines }}"
+  when: pull_errors.stdout | length > 0
+
+- name: Dashboard URL
+  ansible.builtin.command: >
+    oc get route data-science-gateway -n openshift-ingress -o jsonpath='{.spec.host}'
+  register: dashboard
+  changed_when: false
+
+- name: Show dashboard URL
+  ansible.builtin.debug:
+    msg: "OpenShift AI dashboard: https://{{ dashboard.stdout }}"

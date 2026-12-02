@@ -1,0 +1,14 @@
+---
+# Wait until every ClusterOperator is Available, not Progressing, not
+# Degraded, and every MachineConfigPool is Updated.
+- name: Wait for cluster to settle
+  ansible.builtin.shell: |
+    set -o pipefail
+    BAD_CO=$(oc get co --no-headers | awk '$3 != "True" || $4 != "False" || $5 != "False"' | wc -l)
+    BAD_MCP=$(oc get mcp --no-headers | awk '$3 != "True" || $4 != "False" || $5 != "False"' | wc -l)
+    echo "$BAD_CO $BAD_MCP"
+  register: settle
+  until: settle.stdout == "0 0"
+  retries: "{{ wait_retries | default(120) }}"
+  delay: 30
+  changed_when: false

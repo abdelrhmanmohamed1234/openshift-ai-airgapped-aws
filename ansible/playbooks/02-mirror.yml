@@ -1,0 +1,8 @@
+---
+- name: Mirror release, operators and extra images into Quay
+  hosts: bastion
+  become: true
+  environment:
+    PATH: "/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"
+  roles:
+    - mirror

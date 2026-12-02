@@ -1,0 +1,34 @@
+---
+- name: Build htpasswd file
+  ansible.builtin.shell: |
+    set -e
+    rm -f {{ work_dir }}/users.htpasswd
+    {% for u in htpasswd_users %}
+    htpasswd -B -b {{ '-c ' if loop.first else '' }}{{ work_dir }}/users.htpasswd '{{ u.name }}' '{{ u.password }}'
+    {% endfor %}
+    chmod 600 {{ work_dir }}/users.htpasswd
+  changed_when: true
+  no_log: true
+
+- name: Store htpasswd secret
+  ansible.builtin.shell: |
+    set -o pipefail
+    oc create secret generic htpass-secret -n openshift-config \
+      --from-file=htpasswd={{ work_dir }}/users.htpasswd \
+      --dry-run=client -o yaml | oc apply -f -
+  register: htsecret
+  changed_when: "'unchanged' not in htsecret.stdout"
+
+- name: Configure OAuth with the htpasswd provider
+  ansible.builtin.command: >
+    oc patch oauth cluster --type merge
+    -p '{"spec":{"identityProviders":[{"name":"local-users","mappingMethod":"claim","type":"HTPasswd","htpasswd":{"fileData":{"name":"htpass-secret"}}}]}}'
+  register: oauth
+  changed_when: "'no change' not in oauth.stdout"
+
+- name: Grant cluster-admin
+  ansible.builtin.command: oc adm policy add-cluster-role-to-user cluster-admin {{ item.name }}
+  loop: "{{ htpasswd_users | selectattr('cluster_admin') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: false

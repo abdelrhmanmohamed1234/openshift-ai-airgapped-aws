@@ -1,0 +1,7 @@
+---
+# Called after Terraform created bootstrap + masters + workers.
+- name: Wait for bootstrap to complete (20-40 minutes)
+  ansible.builtin.command: openshift-install wait-for bootstrap-complete --dir {{ install_dir }} --log-level info
+  async: 3600
+  poll: 30
+  changed_when: false

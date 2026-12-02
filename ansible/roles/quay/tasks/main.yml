@@ -1,0 +1,161 @@
+---
+# ---------- Pull secrets ----------
+- name: Copy the Red Hat pull secret
+  ansible.builtin.copy:
+    src: "{{ pull_secret_file | expanduser }}"
+    dest: /root/pull-secret.json
+    mode: "0600"
+
+# ---------- mirror-registry (Quay) ----------
+- name: Check whether a registry already answers on the Quay port
+  ansible.builtin.uri:
+    url: "https://{{ registry }}/v2/"
+    validate_certs: false
+    status_code: [200, 401]
+  register: quay_up
+  failed_when: false
+
+- name: Install mirror-registry
+  when: quay_up.status | default(0) not in [200, 401]
+  block:
+    - name: Create installer directory
+      ansible.builtin.file:
+        path: "{{ work_dir }}/mirror-registry"
+        state: directory
+        mode: "0755"
+
+    - name: Copy mirror-registry tarball from the laptop
+      when: mirror_registry_local_tarball | length > 0
+      ansible.builtin.copy:
+        src: "{{ mirror_registry_local_tarball | expanduser }}"
+        dest: "{{ work_dir }}/downloads/mirror-registry.tar.gz"
+        mode: "0644"
+
+    - name: Download mirror-registry (first URL that works)
+      when: mirror_registry_local_tarball | length == 0
+      ansible.builtin.shell: |
+        set -o pipefail
+        for url in {{ mirror_registry_urls | join(' ') }}; do
+          echo "trying $url"
+          if curl -fL --retry 3 -o {{ work_dir }}/downloads/mirror-registry.tar.gz "$url" \
+             && tar tzf {{ work_dir }}/downloads/mirror-registry.tar.gz >/dev/null 2>&1; then
+            echo "downloaded from $url"
+            exit 0
+          fi
+        done
+        echo "no URL worked: download mirror-registry.tar.gz from console.redhat.com and set mirror_registry_local_tarball"
+        exit 1
+      args:
+        creates: "{{ work_dir }}/downloads/mirror-registry.tar.gz"
+
+    - name: Extract mirror-registry
+      ansible.builtin.unarchive:
+        src: "{{ work_dir }}/downloads/mirror-registry.tar.gz"
+        dest: "{{ work_dir }}/mirror-registry"
+        remote_src: true
+
+    # mirror-registry 3.x uses single-dash flags and reads the password from
+    # stdin; 1.x/2.x use --quayHostname style flags. Support both.
+    - name: Detect installer flag style
+      ansible.builtin.command: ./mirror-registry install --help
+      args:
+        chdir: "{{ work_dir }}/mirror-registry"
+      register: mr_help
+      changed_when: false
+      failed_when: false
+
+    - name: Run mirror-registry install (3.x flags)
+      when: "'init-password-stdin' in (mr_help.stdout + mr_help.stderr)"
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo '{{ quay_admin_password }}' | ./mirror-registry install \
+          -hostname {{ bastion_hostname }} \
+          -data-dir {{ data_dir }}/quay \
+          -init-user {{ quay_admin_user }} \
+          -init-password-stdin
+      args:
+        chdir: "{{ work_dir }}/mirror-registry"
+      environment:
+        REGISTRY_AUTH_FILE: /root/pull-secret.json
+      changed_when: true
+      no_log: true
+
+    - name: Run mirror-registry install (1.x/2.x flags)
+      when: "'init-password-stdin' not in (mr_help.stdout + mr_help.stderr)"
+      ansible.builtin.command: >
+        ./mirror-registry install
+        --quayHostname {{ bastion_hostname }}:{{ quay_port }}
+        --quayRoot {{ data_dir }}/quay
+        --quayStorage {{ data_dir }}/quay/storage
+        --sqliteStorage {{ data_dir }}/quay/sqlite
+        --initUser {{ quay_admin_user }}
+        --initPassword {{ quay_admin_password }}
+      args:
+        chdir: "{{ work_dir }}/mirror-registry"
+      environment:
+        REGISTRY_AUTH_FILE: /root/pull-secret.json
+      changed_when: true
+      no_log: true
+
+- name: Find the Quay root CA
+  ansible.builtin.shell: |
+    set -o pipefail
+    find {{ data_dir }}/quay -name rootCA.pem | head -1
+  register: found_ca
+  changed_when: false
+  failed_when: found_ca.stdout | length == 0
+
+- name: Keep the Quay root CA at a fixed path
+  ansible.builtin.copy:
+    src: "{{ found_ca.stdout }}"
+    dest: "{{ quay_root_ca }}"
+    remote_src: true
+    mode: "0644"
+
+- name: Trust the Quay root CA on the bastion
+  ansible.builtin.copy:
+    src: "{{ quay_root_ca }}"
+    dest: /etc/pki/ca-trust/source/anchors/quay-rootCA.pem
+    remote_src: true
+    mode: "0644"
+  notify: Update CA trust
+
+- name: Apply CA trust now
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for Quay to answer with a trusted certificate
+  ansible.builtin.uri:
+    url: "https://{{ registry }}/v2/"
+    status_code: [200, 401]
+  register: quay_health
+  retries: 30
+  delay: 10
+  until: quay_health.status in [200, 401]
+
+# ---------- Merged pull secrets ----------
+# merged = Red Hat + Quay  -> used by oc-mirror and oc on the bastion
+# mirror = Quay only       -> goes into install-config (nodes only talk to Quay)
+- name: Build merged and mirror-only pull secrets
+  ansible.builtin.shell: |
+    set -eo pipefail
+    AUTH=$(printf '%s:%s' '{{ quay_admin_user }}' '{{ quay_admin_password }}' | base64 -w0)
+    jq --arg reg '{{ registry }}' --arg auth "$AUTH" \
+      '.auths[$reg] = {"auth": $auth}' /root/pull-secret.json > /root/pull-secret-merged.json
+    jq -n --arg reg '{{ registry }}' --arg auth "$AUTH" \
+      '{"auths": {($reg): {"auth": $auth}}}' > /root/pull-secret-mirror.json
+    chmod 600 /root/pull-secret-merged.json /root/pull-secret-mirror.json
+    mkdir -p /root/.docker
+    cp /root/pull-secret-merged.json /root/.docker/config.json
+    chmod 600 /root/.docker/config.json
+  args:
+    creates: /root/pull-secret-mirror.json
+  no_log: true
+
+- name: Verify the Quay credentials work
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo '{{ quay_admin_password }}' | podman login --authfile /tmp/quay-test.json \
+      -u '{{ quay_admin_user }}' --password-stdin {{ registry }}
+    rm -f /tmp/quay-test.json
+  changed_when: false
+  no_log: true

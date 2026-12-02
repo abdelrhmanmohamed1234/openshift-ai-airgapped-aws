@@ -1,0 +1,151 @@
+---
+- name: Set hostname
+  ansible.builtin.hostname:
+    name: "{{ bastion_hostname }}"
+
+- name: Set SELinux to permissive (HAProxy binds VIPs and non-standard ports)
+  ansible.posix.selinux:
+    policy: targeted
+    state: permissive
+
+- name: Disable firewalld (access is controlled by AWS security groups)
+  ansible.builtin.systemd:
+    name: firewalld
+    state: stopped
+    enabled: false
+  failed_when: false
+
+- name: Install packages
+  ansible.builtin.dnf:
+    name:
+      - podman
+      - jq
+      - tar
+      - wget
+      - tmux
+      - vim
+      - bind-utils
+      - nmap-ncat
+      - skopeo
+      - httpd
+      - httpd-tools
+      - haproxy
+      - xfsprogs
+      - python3
+      - cronie
+    state: present
+
+# ---------- Secondary IPs used by HAProxy as API and ingress VIPs ----------
+- name: Find the NetworkManager connection of the primary interface
+  ansible.builtin.command: nmcli -g GENERAL.CONNECTION device show {{ ansible_default_ipv4.interface }}
+  register: nm_conn
+  changed_when: false
+
+- name: Add VIPs as secondary addresses
+  ansible.builtin.shell: |
+    set -eo pipefail
+    CONN="{{ nm_conn.stdout }}"
+    CURRENT=$(nmcli -g ipv4.addresses con show "$CONN")
+    CHANGED=0
+    for ip in {{ api_vip }} {{ ingress_vip }}; do
+      if ! echo "$CURRENT" | grep -q "$ip/"; then
+        nmcli con mod "$CONN" +ipv4.addresses "$ip/24"
+        CHANGED=1
+      fi
+    done
+    if [ "$CHANGED" = 1 ]; then
+      # reapply adds the addresses without bouncing the link (keeps SSH alive)
+      nmcli device reapply {{ ansible_default_ipv4.interface }} >/dev/null
+      echo changed
+    fi
+  register: vip_result
+  changed_when: "'changed' in vip_result.stdout"
+
+- name: Verify VIPs are present
+  ansible.builtin.shell: |
+    set -o pipefail
+    ip -4 addr show {{ ansible_default_ipv4.interface }} | grep -c -E '{{ api_vip }}|{{ ingress_vip }}'
+  register: vip_check
+  changed_when: false
+  failed_when: vip_check.stdout | int != 2
+
+# ---------- Data disk for Quay and oc-mirror ----------
+- name: Resolve the Quay EBS volume device
+  ansible.builtin.set_fact:
+    quay_disk: "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_{{ quay_volume_id | replace('-', '') }}"
+
+- name: Wait for the data disk to appear
+  ansible.builtin.wait_for:
+    path: "{{ quay_disk }}"
+    timeout: 300
+
+- name: Create XFS filesystem on the data disk
+  community.general.filesystem:
+    fstype: xfs
+    dev: "{{ quay_disk }}"
+
+- name: Mount the data disk
+  ansible.posix.mount:
+    path: "{{ data_dir }}"
+    src: "{{ quay_disk }}"
+    fstype: xfs
+    opts: defaults,nofail
+    state: mounted
+
+# ---------- SSH key used to reach the RHCOS nodes (core@) ----------
+- name: Generate root SSH key for node access
+  community.crypto.openssh_keypair:
+    path: /root/.ssh/id_ed25519
+    type: ed25519
+
+# ---------- Client tools ----------
+- name: Create working directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ work_dir }}"
+    - "{{ work_dir }}/downloads"
+
+- name: Download OpenShift clients
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: "{{ work_dir }}/downloads/{{ item.file }}"
+    mode: "0644"
+  loop:
+    - { url: "{{ ocp_clients_url }}/openshift-client-linux.tar.gz", file: openshift-client-linux.tar.gz }
+    - { url: "{{ ocp_clients_url }}/openshift-install-linux.tar.gz", file: openshift-install-linux.tar.gz }
+    - { url: "{{ oc_mirror_url }}", file: oc-mirror.tar.gz }
+
+- name: Extract OpenShift clients
+  ansible.builtin.unarchive:
+    src: "{{ work_dir }}/downloads/{{ item.file }}"
+    dest: /usr/local/bin
+    remote_src: true
+    creates: "/usr/local/bin/{{ item.bin }}"
+  loop:
+    - { file: openshift-client-linux.tar.gz, bin: oc }
+    - { file: openshift-install-linux.tar.gz, bin: openshift-install }
+    - { file: oc-mirror.tar.gz, bin: oc-mirror }
+
+- name: Make clients executable
+  ansible.builtin.file:
+    path: "/usr/local/bin/{{ item }}"
+    mode: "0755"
+  loop: [oc, kubectl, openshift-install, oc-mirror]
+
+- name: Check installer version
+  ansible.builtin.command: openshift-install version
+  register: installer_version
+  changed_when: false
+  failed_when: ocp_version not in installer_version.stdout
+
+- name: Write environment helper for interactive sessions
+  ansible.builtin.copy:
+    dest: /root/ocp-env.sh
+    mode: "0644"
+    content: |
+      export OCP_VERSION={{ ocp_version }}
+      export REGISTRY={{ registry }}
+      export KUBECONFIG={{ kubeconfig }}

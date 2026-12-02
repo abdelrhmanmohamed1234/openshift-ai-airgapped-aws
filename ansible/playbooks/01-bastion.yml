@@ -1,0 +1,13 @@
+---
+- name: Prepare the bastion (tools, Quay, httpd, HAProxy)
+  hosts: bastion
+  become: true
+  environment:
+    PATH: "/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"
+  roles:
+    - bastion
+    - quay
+    - webserver
+    - role: loadbalancer
+      vars:
+        include_bootstrap: true

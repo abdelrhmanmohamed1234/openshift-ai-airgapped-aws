@@ -1,0 +1,39 @@
+---
+- name: Install etcd backup script
+  ansible.builtin.template:
+    src: etcd-backup.sh.j2
+    dest: /usr/local/bin/etcd-backup.sh
+    mode: "0750"
+
+- name: Create backup directory
+  ansible.builtin.file:
+    path: "{{ etcd_backup_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Take a first backup now
+  ansible.builtin.command: /usr/local/bin/etcd-backup.sh
+  register: first_backup
+  changed_when: true
+
+- name: Show backup result
+  ansible.builtin.debug:
+    msg: "{{ first_backup.stdout_lines[-1] }}"
+
+- name: Enable crond
+  ansible.builtin.systemd:
+    name: crond
+    state: started
+    enabled: true
+
+- name: Schedule daily etcd backup
+  ansible.builtin.cron:
+    name: etcd-backup
+    cron_file: etcd-backup
+    user: root
+    minute: "{{ etcd_backup_cron.split()[0] }}"
+    hour: "{{ etcd_backup_cron.split()[1] }}"
+    day: "{{ etcd_backup_cron.split()[2] }}"
+    month: "{{ etcd_backup_cron.split()[3] }}"
+    weekday: "{{ etcd_backup_cron.split()[4] }}"
+    job: /usr/local/bin/etcd-backup.sh >> /var/log/etcd-backup.log 2>&1

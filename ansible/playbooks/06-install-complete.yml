@@ -1,0 +1,11 @@
+---
+- name: Approve worker CSRs and wait for install-complete
+  hosts: bastion
+  become: true
+  environment:
+    PATH: "/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"
+    KUBECONFIG: "{{ kubeconfig }}"
+  roles:
+    - role: install
+      vars:
+        install_step: complete

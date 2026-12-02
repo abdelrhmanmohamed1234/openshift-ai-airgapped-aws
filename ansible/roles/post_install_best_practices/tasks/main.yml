@@ -1,0 +1,26 @@
+---
+- name: "1. Identity provider (htpasswd)"
+  ansible.builtin.include_tasks: identity.yml
+
+- name: "2-3. Remove kubeadmin and restrict project self-provisioning"
+  ansible.builtin.include_tasks: access.yml
+
+- name: "4. Project template with quota and limits"
+  ansible.builtin.include_tasks: project_template.yml
+
+- name: "5. Time sync with Amazon Time Sync (rolling node reboot)"
+  ansible.builtin.include_tasks: chrony.yml
+
+- name: "7. Allowed registries"
+  ansible.builtin.include_tasks: registries.yml
+
+- name: Wait for node configuration to roll out
+  ansible.builtin.include_role:
+    name: common
+    tasks_from: wait_stable
+
+- name: "6. Scheduled etcd backup to the bastion (after nodes are stable)"
+  ansible.builtin.include_tasks: etcd_backup.yml
+
+- name: "8. Compliance Operator with CIS scan"
+  ansible.builtin.include_tasks: compliance.yml

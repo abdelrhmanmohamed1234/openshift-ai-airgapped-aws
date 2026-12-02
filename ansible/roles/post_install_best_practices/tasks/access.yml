@@ -1,0 +1,33 @@
+---
+# Never delete kubeadmin before a real admin can log in.
+- name: Verify an htpasswd admin can log in (OAuth rollout takes a few minutes)
+  ansible.builtin.command: >
+    oc login https://api.{{ cluster_name }}.{{ base_domain }}:6443
+    -u {{ admin_user.name }} -p {{ admin_user.password }}
+    --insecure-skip-tls-verify
+    --kubeconfig {{ work_dir }}/verify-login.kubeconfig
+  vars:
+    admin_user: "{{ htpasswd_users | selectattr('cluster_admin') | first }}"
+  register: login
+  until: login.rc == 0
+  retries: 40
+  delay: 15
+  changed_when: false
+  no_log: true
+
+- name: Remove the verification kubeconfig
+  ansible.builtin.file:
+    path: "{{ work_dir }}/verify-login.kubeconfig"
+    state: absent
+
+- name: Remove kubeadmin
+  ansible.builtin.command: oc delete secret kubeadmin -n kube-system --ignore-not-found
+  register: kubeadmin
+  changed_when: "'deleted' in kubeadmin.stdout"
+
+- name: Stop authenticated users from creating projects
+  ansible.builtin.shell: |
+    oc patch clusterrolebinding.rbac self-provisioners -p '{"subjects": null}'
+    oc annotate clusterrolebinding.rbac self-provisioners \
+      rbac.authorization.kubernetes.io/autoupdate=false --overwrite
+  changed_when: true

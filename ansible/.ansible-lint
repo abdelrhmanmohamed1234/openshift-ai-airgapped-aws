@@ -1,0 +1,6 @@
+---
+skip_list:
+  - var-naming[no-role-prefix]   # short register names keep tasks readable
+  - name[template]
+exclude_paths:
+  - .collections/

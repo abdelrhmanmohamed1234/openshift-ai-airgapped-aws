@@ -1,0 +1,67 @@
+#!/bin/bash
+# Managed by Ansible.
+# Runs oc-mirror, then decides whether the result is acceptable:
+#   - every failed image must match the accepted pattern (GPU-only images)
+#   - one automatic retry for transient failures (timeouts)
+set -uo pipefail
+export PATH=/usr/local/bin:$PATH
+
+CONFIG={{ work_dir }}/imageset-config.yaml
+WORKSPACE={{ oc_mirror_workspace }}
+CACHE={{ oc_mirror_cache }}
+LOGS={{ oc_mirror_logs }}
+DEST=docker://{{ registry }}/{{ mirror_namespace }}
+ACCEPTED='{{ oc_mirror_accepted_failures }}'
+RC=0
+
+# REGISTRY_* variables break oc-mirror's embedded registry
+unset REGISTRY_AUTH_FILE
+
+mkdir -p "$LOGS" "$CACHE"
+
+run_mirror() {
+  local log
+  log="$LOGS/mirror-$(date +%Y%m%d-%H%M%S).log"
+  echo ">>> oc-mirror run, log: $log"
+  oc-mirror -c "$CONFIG" \
+    --workspace "file://$WORKSPACE" \
+    --cache-dir "$CACHE" \
+    --image-timeout {{ oc_mirror_image_timeout }} \
+    "$DEST" --v2 >"$log" 2>&1
+  RC=$?
+  echo ">>> oc-mirror exit code: $RC"
+  tail -5 "$log"
+}
+
+unaccepted_failures() {
+  local errfile
+  errfile=$(ls -t "$WORKSPACE"/working-dir/logs/mirroring_errors_*.txt 2>/dev/null | head -1)
+  # No new error list: success only if oc-mirror itself exited cleanly
+  if [ -z "$errfile" ] || [ "$errfile" -ot "$STAMP" ]; then
+    [ "$RC" -ne 0 ] && echo "oc-mirror exited with $RC and no error list"
+    return 0
+  fi
+  grep -oE '[a-z0-9.-]+\.[a-z]{2,}/[^ ]+@sha256:[a-f0-9]{64}' "$errfile" | sort -u | grep -viE "$ACCEPTED"
+}
+
+STAMP=$(mktemp)
+for attempt in 1 2; do
+  touch "$STAMP"
+  run_mirror
+  if [ ! -d "$WORKSPACE/working-dir/cluster-resources" ]; then
+    echo ">>> attempt $attempt: no cluster-resources generated"
+    continue
+  fi
+  FAILED=$(unaccepted_failures)
+  if [ -z "$FAILED" ]; then
+    echo ">>> mirror OK (only accepted failures, if any)"
+    rm -f "$STAMP"
+    exit 0
+  fi
+  echo ">>> attempt $attempt: unaccepted failures:"
+  echo "$FAILED"
+done
+
+rm -f "$STAMP"
+echo ">>> mirror FAILED after retries"
+exit 1

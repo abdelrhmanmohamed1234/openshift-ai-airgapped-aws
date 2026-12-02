@@ -1,0 +1,104 @@
+---
+# ---------- Cluster identity ----------
+cluster_name: ocp-aws
+base_domain: corp.internal
+aws_region: us-east-1
+ocp_version: "4.21.34"
+ocp_channel: stable-4.21
+
+# ---------- Bastion ----------
+bastion_hostname: "bastion.{{ base_domain }}"
+bastion_private_ip: 10.0.0.100
+api_vip: 10.0.0.254
+ingress_vip: 10.0.0.253
+data_dir: /data
+
+# ---------- Node IPs (must match terraform/variables.tf) ----------
+bootstrap_ip: 10.0.1.10
+master_ips: [10.0.1.11, 10.0.1.12, 10.0.1.13]
+worker_ips: [10.0.1.14, 10.0.1.15]
+
+# ---------- Cluster networking ----------
+cluster_network_cidr: 10.128.0.0/14
+cluster_network_host_prefix: 23
+service_network_cidr: 172.30.0.0/16
+machine_network_cidr: 10.0.0.0/16
+
+# ---------- Mirror registry (Quay) ----------
+quay_port: 8443
+quay_admin_user: admin
+registry: "{{ bastion_hostname }}:{{ quay_port }}"
+mirror_namespace: mirror
+quay_root_ca: /root/quay-rootCA.pem
+# Tried in order until one works
+mirror_registry_urls:
+  - https://developers.redhat.com/content-gateway/rest/mirror/pub/openshift-v4/clients/mirror-registry/latest/mirror-registry.tar.gz
+  - https://mirror.openshift.com/pub/openshift-v4/clients/mirror-registry/latest/mirror-registry.tar.gz
+# Optional: path on your laptop to a mirror-registry tarball you downloaded
+# yourself. When set, it is copied instead of downloading.
+mirror_registry_local_tarball: ~/ocp-aws-upi/secrets/mirror-registry.tar.gz
+
+# ---------- Client tools ----------
+ocp_clients_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ ocp_version }}"
+oc_mirror_url: "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/{{ ocp_version }}/oc-mirror.rhel9.tar.gz"
+
+# ---------- Paths on the bastion ----------
+install_dir: /root/ocp
+work_dir: /root/work
+ignition_dir: /var/www/html/ocp
+kubeconfig: "{{ install_dir }}/auth/kubeconfig"
+
+# ---------- Mirroring (single unified ImageSetConfiguration) ----------
+oc_mirror_workspace: "{{ data_dir }}/oc-mirror/workspace"
+oc_mirror_cache: "{{ data_dir }}/oc-mirror/cache"
+oc_mirror_logs: "{{ data_dir }}/oc-mirror/logs"
+oc_mirror_image_timeout: 30m
+# Failures matching this regex are accepted (GPU-only images, not used on a CPU cluster)
+oc_mirror_accepted_failures: "cuda|rocm|spyre|gaudi|nvidia|instructlab"
+
+operator_catalog: "registry.redhat.io/redhat/redhat-operator-index:v4.21"
+operator_packages:
+  - { name: compliance-operator, channel: stable }
+  - { name: file-integrity-operator, channel: stable }
+  - { name: openshift-gitops-operator, channel: latest }
+  - { name: web-terminal, channel: fast }
+  - { name: devworkspace-operator, channel: fast }
+  - { name: openshift-cert-manager-operator, channel: stable-v1 }
+  - { name: rhods-operator, channel: stable-3.5, default_channel: stable-3.5 }
+
+# Images not listed in any operator bundle but needed at runtime.
+# Istio images are used by the ingress operator to run the Gateway API
+# (data-science-gateway). Digests are tied to the OCP release: refresh them
+# when ocp_version changes (see README "Updating versions").
+additional_images:
+  - registry.redhat.io/ubi9/ubi:latest
+  - registry.redhat.io/ubi9/httpd-24:latest
+  - registry.redhat.io/openshift-service-mesh/istio-pilot-rhel9@sha256:2a25d47b4bb3bf346563a0ccea986c0ab0466709ca4cb9d2666ba6a02a8a5f31
+  - registry.redhat.io/openshift-service-mesh/istio-proxyv2-rhel9@sha256:2b5f5aa5ee9974269d8e3666b1bfc58da10c172bf3f1d6defd555fbd1ac9a6ec
+
+# CPU workbench and serving images for OpenShift AI come from Red Hat's
+# disconnected helper list; we keep only the CPU variants.
+rhoai_version: "3.5"
+rhoai_helper_url: "https://raw.githubusercontent.com/red-hat-data-services/rhoai-disconnected-install-helper/main/rhoai-{{ rhoai_version }}.md"
+rhoai_image_filter: 'registry\.redhat\.io/rhoai/[A-Za-z0-9._/-]*-cpu-[A-Za-z0-9._/-]*(?:@sha256:[a-f0-9]{64}|:[A-Za-z0-9._-]+)'
+
+# ---------- Day 2 ----------
+etcd_backup_dir: "{{ data_dir }}/etcd-backups"
+etcd_backup_retention_days: 7
+etcd_backup_cron: "0 2 * * *"
+time_server: 169.254.169.123
+project_quota:
+  requests_cpu: "4"
+  requests_memory: 8Gi
+  limits_cpu: "8"
+  limits_memory: 16Gi
+  pods: "20"
+  pvcs: "5"
+project_request_message: "To request a project, contact the platform team."
+# Default NetworkPolicies in new projects (CIS). Off by default to match the
+# validated manual build; turn on once you have tested OpenShift AI with it.
+project_network_policies: false
+compliance_apply_remediations: true
+
+# ---------- OpenShift AI ----------
+dsc_managed_components: [dashboard, workbenches, kserve]
